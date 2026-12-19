@@ -1,10 +1,10 @@
 import json
 import logging
 import threading
+import time
 from datetime import datetime
 from os import environ
 from typing import Optional
-import time
 
 import paho.mqtt.client as mqtt
 from requests import RequestException
@@ -200,11 +200,20 @@ class RemoteClient:
                 car = self.vehicles_list.get_car_by_vin(vin=vin)
                 if car and car.status.get_energy('Electric').charging.status != INPROGRESS:
                     # fix a psa server bug where charge beginning without status api being properly updated
+                    # Run the wakeup on a delayed timer: this method runs inside paho's on_message callback
+                    # and a 60s sleep here stalls the mqtt network loop (missed keepalive PINGREQ -> disconnect).
                     logger.warning("charge begin but API isn't updated")
-                    time.sleep(60)
-                    self.wakeup(vin)
+                    timer = threading.Timer(60, self._delayed_wakeup, args=(vin,))
+                    timer.daemon = True
+                    timer.start()
             except (IndexError, AttributeError, RateLimitException):
                 logger.exception("on_mqtt_message:")
+
+    def _delayed_wakeup(self, vin):
+        try:
+            self.wakeup(vin)
+        except RateLimitException:
+            logger.exception("_delayed_wakeup:")
 
     def start(self):
         if self.load_otp():
