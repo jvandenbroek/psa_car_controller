@@ -2,12 +2,14 @@ import logging
 import hashlib
 import secrets
 import base64
+import threading
+import time
 from typing import Tuple
 
 from http import HTTPStatus
 from typing import Optional
 
-from oauth2_client.credentials_manager import CredentialManager, ServiceInformation
+from oauth2_client.credentials_manager import CredentialManager, ServiceInformation, OAuthError
 from requests import Response, RequestException
 
 from psa_car_controller.common.utils import rate_limit, TIMEOUT_IN_S
@@ -16,6 +18,11 @@ from psa_car_controller.psa.connected_car_api import ApiClient
 from psa_car_controller.psa.connected_car_api.rest import ApiException
 
 logger = logging.getLogger(__name__)
+
+# Exponential backoff for failed token refreshes (shared by main and remote path: same grant).
+# 1 min, 2, 4, ... capped at 6 h. Reset on a successful refresh or a new login.
+REFRESH_BACKOFF_BASE_S = 60
+REFRESH_BACKOFF_MAX_S = 6 * 3600
 
 
 def generate_sha256_pkce(length: int) -> Tuple[str, str]:
@@ -40,6 +47,9 @@ class OpenIdCredentialManager(CredentialManager):
         self.refresh_callbacks = []
         self.code_verifier = None
         self.redirect_uri = None
+        self._backoff_lock = threading.Lock()
+        self._refresh_failures = 0
+        self._refresh_blocked_until = 0.0
 
     def _grant_password_request_realm(self, login: str, password: str, realm: str) -> dict:
         return {"grant_type": 'password', "username": login, "scope": ' '.join(self.service_information.scopes),
@@ -56,6 +66,7 @@ class OpenIdCredentialManager(CredentialManager):
         self._token_request({"grant_type": 'authorization_code', "code": code,
                              "redirect_uri": self.redirect_uri, "code_verifier": self.code_verifier},
                             False)
+        self._reset_refresh_backoff()
 
     @staticmethod
     def _is_token_expired(response: Response) -> bool:
@@ -73,8 +84,35 @@ class OpenIdCredentialManager(CredentialManager):
     def access_token(self):
         return self._access_token
 
-    @rate_limit(6, 1800)
+    def _reset_refresh_backoff(self):
+        with self._backoff_lock:
+            self._refresh_failures = 0
+            self._refresh_blocked_until = 0.0
+
+    def _refresh_in_backoff(self) -> bool:
+        with self._backoff_lock:
+            remaining = self._refresh_blocked_until - time.monotonic()
+        if remaining > 0:
+            logger.debug("token refresh in backoff, %d s remaining", remaining)
+            return True
+        return False
+
+    def _register_refresh_failure(self):
+        with self._backoff_lock:
+            self._refresh_failures += 1
+            delay = min(REFRESH_BACKOFF_BASE_S * 2 ** (self._refresh_failures - 1), REFRESH_BACKOFF_MAX_S)
+            self._refresh_blocked_until = time.monotonic() + delay
+            failures = self._refresh_failures
+        logger.warning("token refresh failed %d time(s) in a row, next attempt in %d s", failures, delay)
+
+    # The backoff check sits outside the rate-limit decorator so skipped attempts don't use up quota.
     def refresh_token_now(self):
+        if self._refresh_in_backoff():
+            return False
+        return self._refresh_token_now_limited()
+
+    @rate_limit(6, 1800)
+    def _refresh_token_now_limited(self):
         return self._refresh_token_now()
 
     # Separate quota from refresh_token_now: this one is only used as a prerequisite step
@@ -82,8 +120,13 @@ class OpenIdCredentialManager(CredentialManager):
     # runs repeatedly while a vehicle is charging. Sharing one semaphore between that and the
     # main login/reconnect flow let a broken remote token exhaust the quota needed to recover
     # the main API token, turning a temporary remote-token hiccup into a multi-day lockout.
-    @rate_limit(6, 1800)
     def refresh_token_for_remote(self):
+        if self._refresh_in_backoff():
+            return False
+        return self._refresh_token_for_remote_limited()
+
+    @rate_limit(6, 1800)
+    def _refresh_token_for_remote_limited(self):
         return self._refresh_token_now()
 
     def _refresh_token_now(self):
@@ -91,9 +134,15 @@ class OpenIdCredentialManager(CredentialManager):
             self._refresh_token()
             for refresh_callback in self.refresh_callbacks:
                 refresh_callback()
+            self._reset_refresh_backoff()
             return True
         except RequestException as e:
             logger.error("Can't refresh token %s", e)
+            self._register_refresh_failure()
+        except OAuthError:
+            # e.g. 400 invalid_grant: keep propagating (callers handle it), but back off first
+            self._register_refresh_failure()
+            raise
         return False
 
     def request(self, method, url, **kwargs):  # pylint: disable=W0221
